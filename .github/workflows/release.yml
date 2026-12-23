@@ -1,51 +1,3 @@
-# 发布工作流。**这个文件跑在公有仓库 `ghost-job` 上**，源码在私有仓库 `ghost-job-src`：
-# 公开仓库的 Actions 不计费，所以构建放这边跑，私有代码由 `SRC_TOKEN`（只读）拉取。
-#
-# 构建和发版交给 Tauri 官方的 `tauri-apps/tauri-action`：四个平台各自构建完，把安装包直接
-# 传到同一个 Release，省掉产物在 artifact 里中转的一圈（原来那套是 build → upload-artifact
-# → download-artifact → softprops/action-gh-release 五个步骤两个 job）。
-#
-# 它替不掉的三件事，所以仍然自己写，改动时留意：
-#   - 取私有源码：它不认识私库，`SRC_TOKEN` 这步得留
-#   - 从 tag 写版本号：它的 `__VERSION__` 是拿项目版本号去替换 tag 名，方向是反的
-#   - 更新日志：在私有仓库里，读出来塞进 `releaseBody`
-#
-# 后端是 Python（`src-python/`），由 `tauri.conf.json` 的 beforeBuildCommand 调
-# `uv run tauri-runtime build` 用 Nuitka 编成独立二进制，再作为 resources 打进安装包。所以每个
-# 平台除了 Node/Rust 还要有 uv 和 C 编译器：macOS/Windows runner 自带 clang/MSVC，Linux 自带
-# gcc，但 Nuitka 的 standalone 在 Linux 上还要 `patchelf`。Python 版本钉在 3.12，与本地一致。
-#
-# 应用内自动更新用 Tauri 自带的 updater：`createUpdaterArtifacts` 让每个平台额外产出带签名的
-# 更新包（macOS 的 .app.tar.gz、Windows 的 -setup.exe/.msi、Linux 的 .AppImage，各配一个 .sig），
-# tauri-action 把四个腿的更新包汇总成 Release 里的 `latest.json`，应用从
-# `releases/latest/download/latest.json` 取。末尾的 `finalize` job 核对它确实生成了。
-#
-# 维护方式：源码真相是本文件，存在私有仓库 `ghost-job-src/.github/release-workflow.yml`，
-# 改完用 `scripts/release.sh` 复制到公有仓库 `.github/workflows/` 下运行；别直接在公有仓库改，
-# 下次同步会被覆盖。
-#
-# action 版本钉在「恰好切到 node24 的最低主版本」，不追最新：node20 已被 runner 强制换运行时并逐
-# job 告警（2025-09-19 的 deprecation，github.blog/changelog），但升主版本可能改行为，取最低的
-# 那个风险最小。当前 checkout / setup-node / pnpm-action-setup 为 v5，upload-artifact 为 v6
-# ——upload-artifact 的 v5 仍是 node20，必须 v6；setup-uv 为 v7（v6 仍是 node20）。改这几个版本后，正式发版前先
-# `scripts/release.sh <版本> --rehearse` 把四个平台验一遍。
-#
-# 为什么在私有仓库里不放在 `.github/workflows/` 下：那里只有公有仓库会跑它（`SRC_TOKEN` 和
-# 免费额度都在公有仓库），而放在 `workflows/` 下会让编辑器把它当本仓库的工作流校验，报一堆
-# 「Context access might be invalid: SRC_TOKEN」这类假警报（私有仓库里确实没有这个 secret）。
-#
-# 触发方式只有两种，都需要仓库写权限，外部人无法触发，`SRC_TOKEN` 不会被滥用：
-#   - 推送 vX.Y.Z tag：版本号取自 tag，源码取私有仓库的同名 tag（可复现）
-#   - Actions 页手动 Run workflow：自己填版本号；`publish` 选 false 则只构建不发版，
-#     用来验证四平台产物（尤其 macOS 的 dmg）能不能打出来，产物作为 workflow artifact 留下
-#
-# 事前准备（公有仓库 Settings）：
-#   - Secrets 加 `SRC_TOKEN`：细粒度 PAT，只授 `ghost-job-src` 的 Contents: Read
-#   - Secrets 加 `TAURI_SIGNING_PRIVATE_KEY`：更新包签名私钥（`tauri signer generate` 生成的
-#     文件内容），对应的公钥写在 tauri.conf.json 的 `plugins.updater.pubkey`；私钥设了密码时
-#     再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥丢了已安装的版本就再也收不到自动更新
-#   - 更新日志写在私有仓库 `.github/release-notes/vX.Y.Z.md`，没有就只发一行下载提示
-
 name: Release
 
 on:
@@ -78,11 +30,6 @@ env:
   SOURCE_REPO: InfernalAzazel/ghost-job-src
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # 无 FUSE 的 runner 上，AppImage 依赖的 linuxdeploy 要这样跑
-  APPIMAGE_EXTRACT_AND_RUN: "1"
-  # linuxdeploy 会 strip AppDir 里所有 ELF，包括 resources 里 Nuitka 带进来的 Python 动态库；
-  # 那些库由较新的工具链编出（含 .relr.dyn 段），ubuntu-22.04 的 strip 不认识，直接失败
-  NO_STRIP: "true"
 
 jobs:
   build:
@@ -100,11 +47,11 @@ jobs:
           # 每个平台各自原生构建，不传 --target，产物就都落在 target/release/bundle 下
           - name: linux-x86_64
             os: ubuntu-22.04
-            bundles: appimage,deb,rpm
-            # linuxdeploy 失败时 tauri 只报一句 failed to run linuxdeploy，要 --verbose 才有它的输出
+            bundles: deb
+            # Linux 打包失败时看详细输出
             extra_args: --verbose
             # Nuitka 把 libscipy_openblas 放在产物根目录，但给 numpy 扩展模块写的 RPATH 没指到那里，
-            # linuxdeploy 逐个解析依赖时就找不到它，要靠 LD_LIBRARY_PATH 补上（相对仓库工作区）
+            # 逐个解析依赖时可能找不到它，要靠 LD_LIBRARY_PATH 补上（相对仓库工作区）
             lib_dir: src/src-python/dist/py-backend
           - name: macos-aarch64
             os: macos-latest
@@ -115,7 +62,7 @@ jobs:
             bundles: app,dmg
           - name: windows-x86_64
             os: windows-latest
-            bundles: msi,nsis
+            bundles: nsis
     defaults:
       run:
         shell: bash
@@ -183,7 +130,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev rpm patchelf
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@v7
@@ -289,16 +236,14 @@ jobs:
           # 非 draft、非 prerelease 才会被 `releases/latest` 指到，新版本提醒和自动更新都靠它
           releaseDraft: false
           prerelease: false
-          # 汇总各平台更新包生成 latest.json；Windows 同时有 msi 和 nsis，自动更新用 nsis
-          # （下载页最常用的就是 -setup.exe）
+          # 汇总更新包生成 latest.json；Windows 自动更新用 nsis（-setup.exe）
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
           retryAttempts: 2
           # 不设 assetNamePattern：产物名就走 productName 推导的默认形状
-          # （Ghost Job_0.7.1_aarch64.dmg、Ghost Job_0.7.1_x64-setup.exe、
-          # Ghost Job-0.7.1-1.x86_64.rpm 这一族），与 v0.7.0 的历史产物同形。
-          # 之前设成 ghost-job_[version]_[arch][_setup].[ext] 会把连字符换成下划线，
-          # 让下载名跟历史断代
+          # （Ghost Job_0.7.1_aarch64.dmg、Ghost Job_0.7.1_x64-setup.exe 这一族），
+          # 与 v0.7.0 的历史产物同形。之前设成 ghost-job_[version]_[arch][_setup].[ext]
+          # 会把连字符换成下划线，让下载名跟历史断代
 
       - name: Build only (rehearsal)
         if: steps.resolve.outputs.publish != 'true'
@@ -324,11 +269,8 @@ jobs:
           name: ghost-job-${{ matrix.name }}
           path: |
             src/src-tauri/target/release/bundle/**/*.dmg
-            src/src-tauri/target/release/bundle/**/*.msi
             src/src-tauri/target/release/bundle/**/*.exe
-            src/src-tauri/target/release/bundle/**/*.AppImage
             src/src-tauri/target/release/bundle/**/*.deb
-            src/src-tauri/target/release/bundle/**/*.rpm
           if-no-files-found: error
           retention-days: 7
 
@@ -354,8 +296,7 @@ jobs:
       - name: Assert the bundle name
         # 断言挡在发版前：productName 一旦被写回 ghost-job，macOS 装出来就是 ghost-job.app，
         # 用户的旧版 "Ghost Job.app" 不会被覆盖，桌面上会并排出现两个应用；Windows 那边同一个
-        # 名字还决定安装目录和推导出来的 WiX 升级码，改了就从"覆盖升级"变成"并存安装"。
-        # 旧版（v0.7.0 及更早）用的就是 "Ghost Job"，包内可执行文件叫 ghost-job。
+        # 名字还决定安装目录。旧版（v0.7.0 及更早）用的就是 "Ghost Job"，包内可执行文件叫 ghost-job。
         if: runner.os == 'macOS'
         working-directory: src
         run: |
@@ -389,12 +330,11 @@ jobs:
         run: |
           echo "== 打包产物 =="
           find src-tauri/target/release/bundle -maxdepth 2 -type f \
-            \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' \
-               -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+            \( -name '*.dmg' -o -name '*.exe' -o -name '*.deb' \) \
             -exec ls -lh {} \; | sed 's/^/  /' || true
 
   finalize:
-    # 四个腿都传完后核对自动更新要用的 latest.json 和各平台签名都在，再列出最终产物
+    # 四个腿都传完后核对自动更新要用的 latest.json 和签名都在（Linux 只发 deb，不参与自动更新），再列出最终产物
     needs: build
     if: needs.build.outputs.publish == 'true' && needs.build.result == 'success'
     runs-on: ubuntu-latest
@@ -410,7 +350,7 @@ jobs:
           gh release download "$RELEASE_TAG" --repo "$REPO" --pattern latest.json --output latest.json \
             || { echo "::error::$RELEASE_TAG 没有 latest.json，已安装的版本收不到自动更新"; exit 1; }
           cat latest.json
-          for platform in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
+          for platform in darwin-aarch64 darwin-x86_64 windows-x86_64; do
             jq -e --arg p "$platform" '.platforms[$p].signature | length > 0' latest.json > /dev/null \
               || { echo "::error::latest.json 缺少 $platform 的更新包或签名"; exit 1; }
           done
